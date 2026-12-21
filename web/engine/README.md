@@ -36,7 +36,7 @@ Checks of the maths:
 | Test | |
 |---|---|
 | `tests/ca.rs`, `known_house_edges` | the house edges of 8D, 6D S17 and 6D H17 within 0.03% of the published figures |
-| `tests/basic.rs` | basic strategy's close one- and two-deck plays as an independent exact calculation and the published charts have them; 16 v T with surrender; no single change of any decision gains more than 0.0001% of exact expectation (12 games, about 16 seconds) |
+| `tests/basic.rs` | basic strategy's close one- and two-deck plays as an independent exact calculation and the published charts have them; 16 v T with surrender; the chart's hit and split values as a calculation card by card gives them (5 games); no single change of any decision gains more than 0.0001% of exact expectation (12 games, about 16 seconds) |
 | `tests/count_model.rs` | the composition of the unseen cards at a count (`ca::regress`, used by the index generation) moves with their tag sum as in random draws of unseen cards, for counts with separate red tags too |
 | `tests/sim.rs`, `threaded_simulation_agrees_with_analysis` | 40 million shuffle-every-round rounds on all threads against the off-the-top analysis |
 | `tests/offtop.rs` (only on request) | 2 billion shuffle-every-round rounds for each of 11 games (1 to 8 decks, peek/ENHC/OBO, LS/ES, RSA/HSA, 6:5, D10-11) against the off-the-top analysis, within 3.5 SE |

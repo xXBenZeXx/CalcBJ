@@ -14,7 +14,7 @@ Basic strategy itself takes every card the player draws out of the shoe too (hit
 doubles, splits), and in peek games the player's draws know that the dealer has no blackjack, so close one- and two-deck
 plays come out as in the published charts (e.g. double 11 v A with 2 decks S17). Where a total's two-card hands double
 or surrender, its hit/stand fallback comes from the hands of three or more cards that use it (16 v T with surrender:
-stand).
+stand), and the hits and splits that lead to such a total are played on with that fallback.
 
 The house edge off the top then plays that strategy exactly, as the simulator does: hits, doubles and split hands with
 full card removal (a split hand with its own cards and the pair cards out of the shoe; leaving the other split hands'
@@ -30,7 +30,8 @@ their average count in each count bin come from the distribution of the count ov
 composition gives the best play at that count.
 
 Its draw odds stay as they are after the first three cards (exact removal at every count would be too slow), so the
-change that exact removal makes is worked out off the top and carried over to every count, scaled by the cards left.
+change that exact removal makes is worked out off the top, before the fallbacks above turn a decision, and carried over
+to every count, scaled by the cards left.
 Two more things follow the count: the hands of a total are weighted by how often each comes up at that count (with one
 deck T,2 is nine in ten of the 12s at Hi-Lo +1), and a total's stand-or-hit also counts its hands of three or more
 cards, which the simulator plays by the same decision (16 v T stands from 0, as published).

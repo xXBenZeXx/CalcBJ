@@ -1152,8 +1152,9 @@ impl CaEngine {
     /// (followed by the strategy's own play, as the simulator plays it), double and split of the two-card hands takes
     /// the drawn cards out of the shoe, as `exact_off_top` does. In a cell whose two-card hands all double or surrender,
     /// the stand/hit fallback comes from the hands of three or more cards that actually use it (16 v T with surrender:
-    /// stand). Also returns the differences to `evaluate`'s values, which `strategy::build` carries over to the
-    /// analyses at each count. See [`basic_for`] for the remembered results.
+    /// stand), and the values of hits and splits follow it. Also returns the differences to `evaluate`'s values, as they
+    /// are before the fallbacks turn a decision, which `strategy::build` carries over to the analyses at each count. See
+    /// [`basic_for`] for the remembered results.
     pub fn basic_strategy(&mut self) -> (CaResult, ExactAdjust) {
         self.basic_strategy_mode(false)
     }
@@ -1187,15 +1188,7 @@ impl CaEngine {
         // repeat until they settle (one or two rounds in practice).
         let mut res = first;
         for _ in 0..6 {
-            self.begin_exact();
-            let flags = res.flags.clone();
-            for c in &deals {
-                let np = self.set_deal(&shoe, n, c.u, c.a, c.b);
-                let cut = if peek_cond { self.deal_bj(c.u, np) } else { 0.0 };
-                let cards = with_card(with_card(0, c.a), c.b);
-                adj.hit[ExactAdjust::deal(c.u, c.a, c.b)] =
-                    (self.draw(&flags, cards, np, c.a + c.b, c.a == 1 || c.b == 1, 1.0, false) - cut) - c.hh;
-            }
+            self.exact_hits(&shoe, &deals, &res.flags, &mut adj);
             let next = self.decide(true, Some(&adj));
             let same = next.flags == res.flags;
             res = next;
@@ -1206,31 +1199,7 @@ impl CaEngine {
 
         // Splits, played by those hard and soft flags.
         if self.r.max_split_hands >= 2 {
-            self.begin_exact();
-            let flags = res.flags.clone();
-            for c in &deals {
-                if c.a != c.b {
-                    continue;
-                }
-                let k = ExactAdjust::deal(c.u, c.a, c.b);
-                if light {
-                    // The play the split competes with (`decide`'s pass 2), with the exact hit and double values.
-                    let tf = flags[if c.a == 1 { soft_cell(12, c.u) } else { hard_cell(2 * c.a, c.u) }];
-                    let other = if (tf & flag::DOUBLE) != 0 && c.can_d {
-                        c.d + adj.dbl[k]
-                    } else if (tf & flag::STAND) != 0 {
-                        c.s
-                    } else {
-                        c.hh + adj.hit[k]
-                    };
-                    if (c.p - other).abs() >= SPLIT_MARGIN {
-                        continue;
-                    }
-                }
-                let np = self.set_deal(&shoe, n, c.u, c.a, c.b);
-                let pbj = self.deal_bj(c.u, np);
-                adj.split[k] = self.split_exact(&flags, c.a, np, pbj, peek_cond) - c.p;
-            }
+            self.exact_splits(&shoe, &deals, &res.flags, light, &mut adj);
             res = self.decide(true, Some(&adj));
         }
 
@@ -1240,7 +1209,74 @@ impl CaEngine {
         let flags = res.flags.clone();
         self.stand_shift(&shoe, n, &deals, &flags, &res.cell_ev, &mut adj, light);
         res = self.decide(true, Some(&adj));
+
+        // Where that turned a decision, the hits and splits against that upcard are worth something else: with
+        // surrender, a hand that draws to 16 v T stands there. The strategy's values get them worked out again. The
+        // corrections for the analyses at a count stay as they were: there such a total stands or hits by the count, and
+        // the new ones made the index plays worse on random shoes (Hi-Lo with one deck would stop doubling 11 v T at -4,
+        // which is worth about 0.012 a hand).
+        if !light {
+            let turned = |u: usize| (u - 1..CELLS_PER_BIN).step_by(10).any(|cell| res.flags[cell] != flags[cell]);
+            let again: Vec<Combo> = deals.iter().copied().filter(|c| turned(c.u)).collect();
+            if !again.is_empty() {
+                let mut last = adj.clone();
+                self.exact_hits(&shoe, &again, &res.flags, &mut last);
+                if self.r.max_split_hands >= 2 {
+                    self.exact_splits(&shoe, &again, &res.flags, light, &mut last);
+                }
+                let last = self.decide(true, Some(&last));
+                res.player_ev = last.player_ev;
+                res.cell_ev = last.cell_ev;
+            }
+        }
         (res, adj)
+    }
+
+    /// Hits of the two-card hands `deals`, played on by `flags`, every card out of the shoe: their differences to
+    /// `evaluate`'s values, into `adj.hit`.
+    fn exact_hits(&mut self, shoe: &[f64; 11], deals: &[Combo], flags: &[u8], adj: &mut ExactAdjust) {
+        let n = sum(shoe);
+        let peek_cond = !self.r.dealer_bj_takes_all();
+        self.begin_exact();
+        for c in deals {
+            let np = self.set_deal(shoe, n, c.u, c.a, c.b);
+            let cut = if peek_cond { self.deal_bj(c.u, np) } else { 0.0 };
+            let cards = with_card(with_card(0, c.a), c.b);
+            adj.hit[ExactAdjust::deal(c.u, c.a, c.b)] =
+                (self.draw(flags, cards, np, c.a + c.b, c.a == 1 || c.b == 1, 1.0, false) - cut) - c.hh;
+        }
+    }
+
+    /// Splits of the pairs among `deals`, played by the hard and soft cells of `flags`: their differences to
+    /// `evaluate`'s values, into `adj.split`. `light`: only pairs whose split is within `SPLIT_MARGIN` of the
+    /// alternative.
+    fn exact_splits(&mut self, shoe: &[f64; 11], deals: &[Combo], flags: &[u8], light: bool, adj: &mut ExactAdjust) {
+        let n = sum(shoe);
+        let peek_cond = !self.r.dealer_bj_takes_all();
+        self.begin_exact();
+        for c in deals {
+            if c.a != c.b {
+                continue;
+            }
+            let k = ExactAdjust::deal(c.u, c.a, c.b);
+            if light {
+                // The play the split competes with (`decide`'s pass 2), with the exact hit and double values.
+                let tf = flags[if c.a == 1 { soft_cell(12, c.u) } else { hard_cell(2 * c.a, c.u) }];
+                let other = if (tf & flag::DOUBLE) != 0 && c.can_d {
+                    c.d + adj.dbl[k]
+                } else if (tf & flag::STAND) != 0 {
+                    c.s
+                } else {
+                    c.hh + adj.hit[k]
+                };
+                if (c.p - other).abs() >= SPLIT_MARGIN {
+                    continue;
+                }
+            }
+            let np = self.set_deal(shoe, n, c.u, c.a, c.b);
+            let pbj = self.deal_bj(c.u, np);
+            adj.split[k] = self.split_exact(flags, c.a, np, pbj, peek_cond) - c.p;
+        }
     }
 
     /// For every hard and soft cell: how much more the hands of three or more cards that play it prefer standing than
