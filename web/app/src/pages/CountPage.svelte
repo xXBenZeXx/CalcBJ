@@ -241,11 +241,13 @@
       ["Hard", 15, 1, "Surrender", 1],
     ];
     const values = published.map(([kind, total, upcard, play, index]) => {
-      if (app.rules.h17 && kind === "Hard" && upcard === 1) {
-        // H17: 11 v A doubles from -1, 10 v A from +3, and 15 v A surrenders from -1.
-        if (total === 11 && play === "Double") return -1;
-        if (total === 10 && play === "Double") return 3;
-        if (total === 15 && play === "Surrender") return -1;
+      if (app.rules.h17 && kind === "Hard") {
+        // H17: 11 v A doubles from -1, 10 v A from +3, 15 v A surrenders from -1, and 12 v 6 stands from -3 (the
+        // engine's own index with 2, 6 and 8 decks).
+        if (total === 11 && upcard === 1 && play === "Double") return -1;
+        if (total === 10 && upcard === 1 && play === "Double") return 3;
+        if (total === 15 && upcard === 1 && play === "Surrender") return -1;
+        if (total === 12 && upcard === 6 && play === "Stand") return -3;
       }
       return index;
     });
