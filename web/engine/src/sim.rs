@@ -3,11 +3,13 @@
 
 use crate::ca::flag;
 use crate::num::{dmax, round_even_i32};
-use crate::strategy::{BIN_MAX, BIN_MIN, CELLS_PER_BIN, NUM_BINS, PlayTable};
+use crate::strategy::{BIN_MAX, BIN_MIN, CELLS_PER_BIN, NUM_BINS, PlayTable, hard_cell, pair_cell, soft_cell};
 use crate::types::{CountMetric, CountSystem, DeckEstimation, HoleCardRule, Rules, SurrenderRule, TcRounding};
 
 /// Rounds a simulation thread takes at a time.
 pub const CHUNK: i64 = 250_000;
+/// Rounds per call of the dealing loop, see [`SimWorker::run`].
+const BLOCK: i64 = 1_000;
 
 /// Per-count-bin results of a simulation. Results are stored in twentieths of a unit so they stay exact.
 #[derive(Clone, Debug, PartialEq)]
@@ -132,21 +134,28 @@ pub struct SimPlan {
     pub count: CountSystem,
     pub spots: i32,
     pub bins: BinLookup,
-    pub fixed: Vec<u8>,
+    /// The table's decisions as they can be played, and per cell the ones that don't depend on the count.
     pub flags: Vec<u8>,
+    pub fixed: Vec<u8>,
     pub insure: Vec<bool>,
 }
 
 impl SimPlan {
     pub fn new(rules: &Rules, count: &CountSystem, table: &PlayTable, spots: i32) -> SimPlan {
+        SimPlan::from_decisions(rules, count, &table.flags, &table.insure, spots)
+    }
+
+    /// The plan from the `flags` and `insure` of a [`PlayTable`], which are all a simulation needs of it.
+    pub fn from_decisions(rules: &Rules, count: &CountSystem, flags: &[u8], insure: &[bool], spots: i32) -> SimPlan {
+        let flags = playable(rules, flags);
         SimPlan {
             rules: rules.clone(),
             count: count.clone(),
             spots,
             bins: build_bins(rules, count),
-            fixed: fixed_cells(table),
-            flags: table.flags.clone(),
-            insure: table.insure.clone(),
+            fixed: fixed_cells(&flags),
+            flags,
+            insure: insure.to_vec(),
         }
     }
 }
@@ -249,14 +258,30 @@ pub fn build_bins(r: &Rules, cs: &CountSystem) -> BinLookup {
 }
 
 /// Per cell: its flags when they are the same at every count (no index play), otherwise 0xFF.
-pub fn fixed_cells(t: &PlayTable) -> Vec<u8> {
+pub fn fixed_cells(flags: &[u8]) -> Vec<u8> {
     (0..CELLS_PER_BIN)
         .map(|c| {
-            let v = t.flags[c];
-            let same = (1..NUM_BINS).all(|b| t.flags[b * CELLS_PER_BIN + c] == v);
+            let v = flags[c];
+            let same = (1..NUM_BINS).all(|b| flags[b * CELLS_PER_BIN + c] == v);
             if same { v } else { 0xFF }
         })
         .collect()
+}
+
+/// The decisions as the simulator can play them: 21 and bust hands stand whatever the table says, and hands that may
+/// not double under the rules don't.
+fn playable(rules: &Rules, flags: &[u8]) -> Vec<u8> {
+    let play = |(i, &f): (usize, &u8)| {
+        let hand = i % CPB / 10;
+        if hand == BUST || TABLES.total[hand] == 21 {
+            flag::STAND
+        } else if rules.can_double_total(hand as i32, hand > 21) {
+            f
+        } else {
+            f & !flag::DOUBLE
+        }
+    };
+    flags.iter().enumerate().map(play).collect()
 }
 
 const MAXH: usize = 8;
@@ -264,6 +289,72 @@ const MAX_SPOTS: usize = 7;
 const CPB: usize = CELLS_PER_BIN;
 /// Cards are stored packed: ((tag + TAG_BIAS) << 4) | rank, so one load gives both the rank and the count tag.
 const TAG_BIAS: i32 = 512;
+/// Columns of tables by rank: all that a card's four rank bits can say, so that looking one up needs no range check.
+const RANKS: usize = 16;
+
+/// While it is played, a hand is a single number: its row of ten strategy cells (hard totals, soft totals, pairs), 0
+/// once it is bust. The next card and the next decision then take one table lookup each, where adding up totals and
+/// aces takes branches that the processor often guesses wrong.
+const HANDS: usize = CPB / 10;
+const BUST: usize = 0;
+const BLACKJACK: usize = soft_cell(21, 1) / 10;
+
+struct HandTables {
+    /// The hand after another card: `next[hand][rank]`.
+    next: [[u8; RANKS]; HANDS],
+    /// The hand of two cards (a pair counts as its total): `two[rank][rank]`.
+    two: [[u8; RANKS]; RANKS],
+    /// A hand's best total, 0 when it is bust.
+    total: [i32; HANDS],
+}
+
+static TABLES: HandTables = hand_tables();
+
+fn two_cards(a: usize, b: usize) -> usize {
+    TABLES.two[a][b] as usize
+}
+
+fn with_card(hand: usize, card: usize) -> usize {
+    TABLES.next[hand][card] as usize
+}
+
+const fn hand_tables() -> HandTables {
+    /// The hand of cards adding up to `sum` with aces as 1.
+    const fn hand(sum: usize, ace: bool) -> u8 {
+        let row = if sum > 21 {
+            BUST
+        } else if ace && sum <= 11 {
+            soft_cell(sum + 10, 1) / 10
+        } else {
+            hard_cell(sum, 1) / 10
+        };
+        row as u8
+    }
+    let mut t = HandTables { next: [[0; RANKS]; HANDS], two: [[0; RANKS]; RANKS], total: [0; HANDS] };
+    // Every sum of two or more cards, without and with an ace.
+    let mut i = 2 * 2;
+    while i < 2 * 22 {
+        let (sum, ace) = (i / 2, i % 2 == 1);
+        let h = hand(sum, ace) as usize;
+        t.total[h] = (if ace && sum <= 11 { sum + 10 } else { sum }) as i32;
+        let mut c = 1;
+        while c <= 10 {
+            t.next[h][c] = hand(sum + c, ace || c == 1);
+            c += 1;
+        }
+        i += 1;
+    }
+    let mut a = 1;
+    while a <= 10 {
+        let mut b = 1;
+        while b <= 10 {
+            t.two[a][b] = hand(a + b, a == 1 || b == 1);
+            b += 1;
+        }
+        a += 1;
+    }
+    t
+}
 
 fn split_mix(x: &mut u64) -> u64 {
     *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -285,8 +376,6 @@ pub struct SimWorker {
     bj20: i32,
     spot_a: usize,
     spot_b: Option<usize>,
-    dbl_mode: i32,
-    h17: bool,
     das: bool,
     rsa: bool,
     hsa: bool,
@@ -297,12 +386,13 @@ pub struct SimWorker {
     surr_at_turn: bool,
     ins_on: bool,
     late_surr: bool,
+    /// Hands the dealer takes another card to.
+    dealer_draws: [bool; HANDS],
     insure: Vec<bool>,
     count: CountSystem,
     scale: i32,
     shoe: Vec<i32>,
     base_shoe: Vec<i32>,
-    scratch: Vec<i32>,
     pos: i32,
     rc: i32,
     round_start: i32,
@@ -315,18 +405,17 @@ pub struct SimWorker {
     rhave: bool,
     bin_rows: Vec<i16>,
     cr_row: Vec<i32>,
-    fixed: Vec<u8>,
+    /// Decision flags by hand and upcard, 0xFF where they depend on the count: then `flags` has them.
+    fixed: [[u8; RANKS]; HANDS],
     flags: Vec<u8>,
-    p1: [i32; MAX_SPOTS],
-    p2: [i32; MAX_SPOTS],
+    p1: [usize; MAX_SPOTS],
+    p2: [usize; MAX_SPOTS],
     status: [i32; MAX_SPOTS],
     insured: [bool; MAX_SPOTS],
     result: [i32; MAX_SPOTS],
     n_hands: [usize; MAX_SPOTS],
-    h_total: [i32; MAX_SPOTS * MAXH],
-    h_bet: [i32; MAX_SPOTS * MAXH],
-    hf: [i32; MAXH],
-    hs: [i32; MAXH],
+    h_total: [[i32; MAXH]; MAX_SPOTS],
+    h_bet: [[i32; MAXH]; MAX_SPOTS],
     pub n: Vec<i64>,
     pub sa: Vec<i64>,
     pub qa: Vec<i64>,
@@ -363,6 +452,10 @@ impl SimWorker {
         let mut x = seed;
         let rng = [split_mix(&mut x), split_mix(&mut x), split_mix(&mut x), split_mix(&mut x)];
         let spots = spots as usize;
+        let mut fixed = [[flag::STAND; RANKS]; HANDS];
+        for (cell, &f) in plan.fixed.iter().enumerate() {
+            fixed[cell / 10][cell % 10 + 1] = f;
+        }
         SimWorker {
             n_cards,
             cut: r.cut_card(spots as i32),
@@ -374,12 +467,6 @@ impl SimWorker {
             bj20: round_even_i32(r.blackjack_pays * 20.0),
             spot_a: spots - 1,
             spot_b: if spots >= 2 { Some(spots - 2) } else { None },
-            dbl_mode: match r.double_on {
-                crate::types::DoubleRule::AnyTwo => 0,
-                crate::types::DoubleRule::NineToEleven => 1,
-                crate::types::DoubleRule::TenToEleven => 2,
-            },
-            h17: r.h17,
             das: r.das,
             rsa: r.resplit_aces,
             hsa: r.hit_split_aces,
@@ -390,11 +477,15 @@ impl SimWorker {
             surr_at_turn: r.surrender != SurrenderRule::None && !es_peek,
             ins_on: r.insurance,
             late_surr: r.surrender == SurrenderRule::Late,
+            dealer_draws: std::array::from_fn(|h| match TABLES.total[h] {
+                0 => false,
+                17 => r.h17 && h == soft_cell(17, 1) / 10,
+                t => t < 17,
+            }),
             insure: plan.insure.clone(),
             count: cs.clone(),
             scale,
             shoe: base_shoe.clone(),
-            scratch: vec![0; n_cards as usize],
             base_shoe,
             pos: 0,
             rc: 0,
@@ -408,7 +499,7 @@ impl SimWorker {
             rhave: false,
             bin_rows: plan.bins.rows.clone(),
             cr_row: plan.bins.cr_row.clone(),
-            fixed: plan.fixed.clone(),
+            fixed,
             flags: plan.flags.clone(),
             p1: [0; MAX_SPOTS],
             p2: [0; MAX_SPOTS],
@@ -416,10 +507,8 @@ impl SimWorker {
             insured: [false; MAX_SPOTS],
             result: [0; MAX_SPOTS],
             n_hands: [0; MAX_SPOTS],
-            h_total: [0; MAX_SPOTS * MAXH],
-            h_bet: [0; MAX_SPOTS * MAXH],
-            hf: [0; MAXH],
-            hs: [0; MAXH],
+            h_total: [[0; MAXH]; MAX_SPOTS],
+            h_bet: [[0; MAXH]; MAX_SPOTS],
             n: vec![0; NUM_BINS],
             sa: vec![0; NUM_BINS],
             qa: vec![0; NUM_BINS],
@@ -489,40 +578,50 @@ impl SimWorker {
         if self.round_start <= 0 {
             return;
         }
-        let rs = self.round_start as usize;
-        let in_play = (self.n_cards - self.round_start) as usize;
-        self.scratch[..in_play].copy_from_slice(&self.shoe[rs..rs + in_play]);
-        self.shoe.copy_within(0..rs, in_play);
-        self.shoe[..in_play].copy_from_slice(&self.scratch[..in_play]);
-        let mut r = self.irc;
-        for &v in &self.shoe[..in_play] {
-            r += (v >> 4) - TAG_BIAS;
+        self.shoe.rotate_left(self.round_start as usize);
+        let in_play = self.n_cards - self.round_start;
+        let mut rc = self.irc;
+        for &v in &self.shoe[..in_play as usize] {
+            rc += (v >> 4) - TAG_BIAS;
         }
         if self.hole_hidden && self.hole_v >= 0 {
-            r -= (self.hole_v >> 4) - TAG_BIAS;
+            rc -= (self.hole_v >> 4) - TAG_BIAS;
         }
-        self.rc = r;
-        self.pos = in_play as i32;
+        self.rc = rc;
+        self.pos = in_play;
         self.round_start = 0;
         self.must_shuffle = true;
         self.emergency += 1;
     }
 
+    /// Deals and plays `rounds` rounds, in blocks: browsers start WebAssembly code in a quickly compiled, slow version
+    /// and change to the fast one only where a function is called, so one long loop would stay slow until its end.
     pub fn run(&mut self, rounds: i64) {
-        for _ in 0..rounds {
-            self.play_round();
+        let mut left = rounds;
+        while left > 0 {
+            let block = left.min(BLOCK);
+            self.play_block(block);
+            left -= block;
         }
         self.rounds += rounds;
     }
 
-    #[inline]
+    /// What a usual round needs is compiled into this one loop, hence `inline(always)` below: left to itself, the
+    /// compiler keeps some parts separate and the simulation takes a tenth longer.
+    #[inline(never)]
+    fn play_block(&mut self, rounds: i64) {
+        for _ in 0..rounds {
+            self.play_round();
+        }
+    }
+
+    #[inline(always)]
     fn bin(&self) -> usize {
         let cr = (self.n_cards - self.pos).max(0);
-        let r = self.rc;
-        if r < self.rc_min || r > self.rc_max {
-            return self.outside_bin(r, cr);
+        if self.rc < self.rc_min || self.rc > self.rc_max {
+            return self.outside_bin(self.rc, cr);
         }
-        self.bin_rows[(self.cr_row[cr as usize] + (r - self.rc_min)) as usize] as usize
+        self.bin_rows[(self.cr_row[cr as usize] + (self.rc - self.rc_min)) as usize] as usize
     }
 
     /// The bin of a running count the table doesn't hold. The table stops at 4000 scaled units either side; only
@@ -532,23 +631,23 @@ impl SimWorker {
         (metric_value(&self.count, self.scale, r, cr).clamp(BIN_MIN, BIN_MAX) - BIN_MIN) as usize
     }
 
-    /// Decision flags for a cell at the current count; cells without index plays skip the count lookup.
-    #[inline]
-    fn fl(&self, cell: usize) -> u8 {
-        let f = self.fixed[cell];
-        if f != 0xFF { f } else { self.flags[self.bin() * CPB + cell] }
+    /// Decision flags at the current count; hands without index plays skip the count lookup.
+    #[inline(always)]
+    fn decide(&self, hand: usize, up: usize) -> u8 {
+        let f = self.fixed[hand][up];
+        if f != 0xFF { f } else { self.flags[self.bin() * CPB + hand * 10 + up - 1] }
     }
 
     /// Deals a card face up: returns its rank and adds its tag to the running count.
-    #[inline]
-    fn draw(&mut self) -> i32 {
+    #[inline(always)]
+    fn draw(&mut self) -> usize {
         let v = self.draw_hidden();
         self.rc += (v >> 4) - TAG_BIAS;
-        v & 15
+        (v & 15) as usize
     }
 
     /// Deals a card face down (packed value, not counted).
-    #[inline]
+    #[inline(always)]
     fn draw_hidden(&mut self) -> i32 {
         if self.pos >= self.n_cards {
             self.mid_round_reshuffle();
@@ -560,24 +659,15 @@ impl SimWorker {
         }
         let p = self.pos;
         let j = (p + self.next_int(self.n_cards - p)) as usize;
+        let v = self.shoe[j];
         self.shoe.swap(j, p as usize);
         self.pos = p + 1;
-        self.shoe[p as usize]
+        v
     }
 
-    fn can_double(&self, h: i32, soft: bool) -> bool {
-        if self.dbl_mode == 0 {
-            return true;
-        }
-        if soft {
-            return false;
-        }
-        if self.dbl_mode == 1 { (9..=11).contains(&h) } else { (10..=11).contains(&h) }
-    }
-
-    fn wants_surrender(&self, c1: i32, c2: i32, up: i32) -> bool {
+    fn wants_surrender(&self, c1: usize, c2: usize, up: usize) -> bool {
         if c1 == c2 {
-            let pf = self.fl((440 + (c1 - 1) * 10 + (up - 1)) as usize);
+            let pf = self.decide(pair_cell(c1, 1) / 10, up);
             if (pf & flag::SURRENDER) != 0 {
                 return true;
             }
@@ -585,91 +675,83 @@ impl SimWorker {
                 return false;
             }
         }
-        let h = c1 + c2;
-        let soft = (c1 == 1 || c2 == 1) && h <= 11;
-        let cell = if soft { 220 + (h + 10) * 10 + (up - 1) } else { h * 10 + (up - 1) };
-        (self.fl(cell as usize) & flag::SURRENDER) != 0
+        (self.decide(two_cards(c1, c2), up) & flag::SURRENDER) != 0
     }
 
-    fn play_hand(&mut self, a: i32, b: i32, up: i32, split: bool, bet: &mut i32) -> i32 {
-        let mut h = a + b;
-        let mut ace = a == 1 || b == 1;
-        let mut soft = ace && h <= 11;
-        let mut best = if soft { h + 10 } else { h };
-        if best == 21 {
-            return 21;
-        }
-        let mut cell = if soft { 220 + best * 10 + (up - 1) } else { h * 10 + (up - 1) };
-        let mut f = self.fl(cell as usize);
-        // Split aces may be hit (HSA) but not doubled, as in the combinatorial analysis.
-        if (f & flag::DOUBLE) != 0 && (!split || (self.das && a != 1)) && self.can_double(h, soft) {
+    /// Plays a hand whose first decision is `f`. Returns the hand it becomes and its bet.
+    #[inline(always)]
+    fn play_hand(&mut self, mut hand: usize, mut f: u8, up: usize, may_double: bool) -> (usize, i32) {
+        if (f & flag::DOUBLE) != 0 && may_double {
             let c = self.draw();
-            h += c;
-            if c == 1 {
-                ace = true;
-            }
-            *bet = 2;
-            if h > 21 {
-                return 99;
-            }
-            return if ace && h <= 11 { h + 10 } else { h };
+            return (with_card(hand, c), 2);
         }
         while (f & flag::STAND) == 0 {
             let c = self.draw();
-            h += c;
-            if c == 1 {
-                ace = true;
-            }
-            if h > 21 {
-                return 99;
-            }
-            soft = ace && h <= 11;
-            best = if soft { h + 10 } else { h };
-            if best == 21 {
-                return 21;
-            }
-            cell = if soft { 220 + best * 10 + (up - 1) } else { h * 10 + (up - 1) };
-            f = self.fl(cell as usize);
+            hand = with_card(hand, c);
+            f = self.decide(hand, up);
         }
-        best
+        (hand, 1)
     }
 
-    fn play_spot(&mut self, s: usize, up: i32) {
-        let b0 = s * MAXH;
+    /// Plays a spot of two different cards, which stays one hand. Returns its total, 0 when it is out of the round.
+    #[inline(always)]
+    fn play_spot(&mut self, s: usize, up: usize) -> i32 {
+        let hand = two_cards(self.p1[s], self.p2[s]);
+        let f = self.decide(hand, up);
+        if self.surr_at_turn && (f & flag::SURRENDER) != 0 {
+            self.status[s] = 1;
+            return 0;
+        }
+        let (hand, bet) = self.play_hand(hand, f, up, true);
+        let total = TABLES.total[hand];
+        self.n_hands[s] = 1;
+        self.h_total[s][0] = total;
+        self.h_bet[s][0] = bet;
+        total
+    }
+
+    /// Plays a spot of two equal cards, split as often as the strategy and the rules have it. Returns its best total,
+    /// 0 when all its hands are out of the round.
+    #[inline(never)]
+    fn play_pair(&mut self, s: usize, up: usize) -> i32 {
+        let a = self.p1[s];
+        if self.surr_at_turn && self.wants_surrender(a, a, up) {
+            self.status[s] = 1;
+            return 0;
+        }
         let mut nh = 1;
-        self.hf[0] = self.p1[s];
-        self.hs[0] = self.p2[s];
         let mut split = false;
+        let mut best = 0;
         let mut h = 0;
         while h < nh {
-            let a = self.hf[h];
-            let mut b = self.hs[h];
-            if b == 0 {
-                b = self.draw();
-            }
+            // The first hand has its second card already; hands split off get theirs when their turn comes.
+            let mut b = if h == 0 { a } else { self.draw() };
             while a == b && nh < self.max_hands && (a != 1 || !split || self.rsa) {
-                if (self.fl((440 + (a - 1) * 10 + (up - 1)) as usize) & flag::SPLIT) == 0 {
+                if (self.decide(pair_cell(a, 1) / 10, up) & flag::SPLIT) == 0 {
                     break;
                 }
-                self.hf[nh] = a;
-                self.hs[nh] = 0;
                 nh += 1;
                 split = true;
                 b = self.draw();
             }
+            let mut hand = two_cards(a, b);
             let mut bet = 1;
-            let total = if split && a == 1 && !self.hsa {
-                if b == 1 { 12 } else { 11 + b }
-            } else {
-                self.play_hand(a, b, up, split, &mut bet)
-            };
-            self.h_total[b0 + h] = total;
-            self.h_bet[b0 + h] = bet;
+            if !split || a != 1 || self.hsa {
+                // Split aces may be hit (HSA) but not doubled, as in the combinatorial analysis.
+                let f = self.decide(hand, up);
+                (hand, bet) = self.play_hand(hand, f, up, !split || (self.das && a != 1));
+            }
+            let total = TABLES.total[hand];
+            self.h_total[s][h] = total;
+            self.h_bet[s][h] = bet;
+            best = best.max(total);
             h += 1;
         }
         self.n_hands[s] = nh;
+        best
     }
 
+    #[inline(always)]
     fn record(&mut self, bin: usize) {
         let a = self.result[self.spot_a] as i64;
         self.n[bin] += 1;
@@ -683,6 +765,7 @@ impl SimWorker {
         }
     }
 
+    #[inline(always)]
     fn play_round(&mut self) {
         if self.pos >= self.cut || self.must_shuffle {
             self.shuffle();
@@ -707,15 +790,13 @@ impl SimWorker {
         let mut hole = 0;
         if self.peek {
             self.hole_v = self.draw_hidden();
-            hole = self.hole_v & 15;
+            hole = (self.hole_v & 15) as usize;
             self.hole_hidden = true;
         }
 
         for s in 0..spots {
             self.insured[s] = false;
-            self.n_hands[s] = 0;
-            let (c1, c2) = (self.p1[s], self.p2[s]);
-            self.status[s] = if (c1 == 1 && c2 == 10) || (c1 == 10 && c2 == 1) { 2 } else { 0 };
+            self.status[s] = if two_cards(self.p1[s], self.p2[s]) == BLACKJACK { 2 } else { 0 };
         }
         if self.es_peek {
             for s in 0..spots {
@@ -734,7 +815,7 @@ impl SimWorker {
 
         let mut dealer_bj = false;
         if self.peek {
-            dealer_bj = (up == 1 && hole == 10) || (up == 10 && hole == 1);
+            dealer_bj = two_cards(up, hole) == BLACKJACK;
             if dealer_bj {
                 self.rc += (self.hole_v >> 4) - TAG_BIAS;
                 self.hole_hidden = false;
@@ -754,20 +835,13 @@ impl SimWorker {
             }
         }
 
-        let mut any_live = false;
+        // Not 0 when a hand is left that the dealer has to play against.
+        let mut live = 0;
         for s in 0..spots {
             if self.status[s] != 0 {
                 continue;
             }
-            if self.surr_at_turn && self.wants_surrender(self.p1[s], self.p2[s], up) {
-                self.status[s] = 1;
-                continue;
-            }
-            self.play_spot(s, up);
-            if !any_live {
-                let b0 = s * MAXH;
-                any_live = self.h_total[b0..b0 + self.n_hands[s]].iter().any(|&t| t <= 21);
-            }
+            live |= if self.p1[s] == self.p2[s] { self.play_pair(s, up) } else { self.play_spot(s, up) };
         }
 
         if self.peek {
@@ -775,32 +849,20 @@ impl SimWorker {
             self.hole_hidden = false;
         } else {
             hole = self.draw();
-            dealer_bj = (up == 1 && hole == 10) || (up == 10 && hole == 1);
+            dealer_bj = two_cards(up, hole) == BLACKJACK;
         }
-        let mut dh = up + hole;
-        let mut dace = up == 1 || hole == 1;
-        let mut d_final = 0;
-        if !dealer_bj {
-            if any_live {
-                loop {
-                    let best = if dace && dh <= 11 { dh + 10 } else { dh };
-                    if best > 17 || (best == 17 && !(self.h17 && dace && dh == 7)) {
-                        break;
-                    }
-                    let c = self.draw();
-                    dh += c;
-                    if c == 1 {
-                        dace = true;
-                    }
-                }
+        let mut dealer = two_cards(up, hole);
+        if live != 0 && !dealer_bj {
+            while self.dealer_draws[dealer] {
+                let c = self.draw();
+                dealer = with_card(dealer, c);
             }
-            let bst = if dace && dh <= 11 { dh + 10 } else { dh };
-            d_final = if bst > 21 { 0 } else { bst };
         }
+        // A bust dealer counts as 1: below every hand still in the round, above the 0 of a bust one, which loses anyway.
+        let d_final = TABLES.total[dealer].max(1);
 
         for s in 0..spots {
-            let b0 = s * MAXH;
-            let hands = b0..b0 + self.n_hands[s];
+            let hands = 0..self.n_hands[s];
             let mut res = match self.status[s] {
                 1 => {
                     if dealer_bj && self.late_surr {
@@ -818,7 +880,7 @@ impl SimWorker {
                 }
                 _ if dealer_bj => {
                     if self.takes_all {
-                        -20 * self.h_bet[hands].iter().sum::<i32>()
+                        -20 * self.h_bet[s][hands].iter().sum::<i32>()
                     } else {
                         -20
                     }
@@ -826,15 +888,8 @@ impl SimWorker {
                 _ => {
                     let mut res = 0;
                     for h in hands {
-                        let t = self.h_total[h];
-                        let bet = self.h_bet[h] * 20;
-                        if t > 21 {
-                            res -= bet;
-                        } else if d_final == 0 || t > d_final {
-                            res += bet;
-                        } else if t < d_final {
-                            res -= bet;
-                        }
+                        let t = self.h_total[s][h];
+                        res += self.h_bet[s][h] * 20 * ((t > d_final) as i32 - (t < d_final) as i32);
                     }
                     res
                 }

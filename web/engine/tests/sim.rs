@@ -66,6 +66,41 @@ fn threaded_simulation_agrees_with_analysis() {
     assert!(z.abs() < 4.0, "simulation differs from the analysis by {z:.1} standard errors");
 }
 
+/// Overrides can ask for plays that aren't possible: hands of 21 stand all the same, and only the totals that the rules
+/// allow to double do. Those that are possible count.
+#[test]
+fn impossible_overrides_change_nothing() {
+    let cs = CountSystem::default();
+    let always = |kind, total, upcard, play| IndexOverride {
+        enabled: true,
+        kind,
+        total,
+        upcard,
+        play,
+        at_or_above: true,
+        index: -100.0,
+    };
+    let run = |r: &Rules, overrides: Vec<IndexOverride>| {
+        let pt = strategy::build(r, &cs, &StrategyConfig { overrides, ..StrategyConfig::default() });
+        let d = simulate(&SimPlan::new(r, &cs, &pt, 2), 200_000, 1, 5);
+        (d.n, d.sa, d.qa, d.ab)
+    };
+    for (double_on, forbidden, allowed) in [(DoubleRule::NineToEleven, 8, 9), (DoubleRule::TenToEleven, 9, 10)] {
+        let r = Rules { double_on, ..Rules::default() };
+        let plain = run(&r, vec![]);
+        let mut impossible = Vec::new();
+        for up in 1..=10 {
+            impossible.push(always(HandKind::Hard, 21, up, PlayKind::Hit));
+            impossible.push(always(HandKind::Soft, 21, up, PlayKind::Hit));
+            impossible.push(always(HandKind::Hard, forbidden, up, PlayKind::Double));
+            impossible.push(always(HandKind::Hard, 12, up, PlayKind::Double));
+            impossible.push(always(HandKind::Soft, 18, up, PlayKind::Double));
+        }
+        assert_eq!(run(&r, impossible), plain, "{double_on:?}");
+        assert_ne!(run(&r, vec![always(HandKind::Hard, allowed, 10, PlayKind::Double)]), plain, "{double_on:?}");
+    }
+}
+
 #[test]
 fn merge_adds_tallies() {
     let r = Rules::default();

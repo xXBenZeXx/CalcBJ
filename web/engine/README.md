@@ -39,6 +39,7 @@ Checks of the maths:
 | `tests/basic.rs` | basic strategy's close one- and two-deck plays as an independent exact calculation and the published charts have them; 16 v T with surrender; the chart's hit and split values as a calculation card by card gives them (5 games); no single change of any decision gains more than 0.0001% of exact expectation (12 games, about 16 seconds) |
 | `tests/count_model.rs` | the composition of the unseen cards at a count (`ca::regress`, used by the index generation) moves with their tag sum as in random draws of unseen cards, for counts with separate red tags too |
 | `tests/sim.rs`, `threaded_simulation_agrees_with_analysis` | 40 million shuffle-every-round rounds on all threads against the off-the-top analysis |
+| `tests/sim.rs`, `impossible_overrides_change_nothing` | overrides that can't be played (hitting 21, doubling a total that the rules don't let double) leave every tally as it is |
 | `tests/offtop.rs` (only on request) | 2 billion shuffle-every-round rounds for each of 11 games (1 to 8 decks, peek/ENHC/OBO, LS/ES, RSA/HSA, 6:5, D10-11) against the off-the-top analysis, within 3.5 SE |
 | `tests/results_version.rs` | a fingerprint of the fixtures' simulation results (strategy decisions, seeded tallies) for the current `RESULTS_VERSION` (below) |
 
@@ -82,8 +83,10 @@ relative), from `exp` and `ln` and from that order of the analyses.
 
 ## Speed
 
-Rounds per second on the Ryzen 7 9800X3D. Both benchmarks print the same checksum, so native code and WebAssembly deal
-exactly the same cards from the same seed.
+Rounds per second on the Ryzen 7 9800X3D with version 0.1.8. The simulator has become faster since: measured on one
+thread of a Core i7-1260P, these games gained 1.2x to 1.4x natively and 1.3x to 1.7x as WebAssembly. Both benchmarks
+print the same checksums, before and since, so native code and WebAssembly deal exactly the same cards from the same
+seed.
 
 | Game | Rust native, 1 thread / 16 | Rust as WebAssembly in Node, 1 thread |
 |---|---|---|
@@ -98,7 +101,7 @@ exactly the same cards from the same seed.
 cargo run --release --example bench          # Rust native
 ```
 
-`..\wasm-bench` builds the engine as a 121 KB WebAssembly module and runs the same benchmark in Node:
+`..\wasm-bench` builds the engine as a WebAssembly module of about 200 KB and runs the same benchmark in Node:
 
 ```
 cd ..\wasm-bench

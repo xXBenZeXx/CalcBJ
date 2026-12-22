@@ -58,7 +58,11 @@ fn strategy_tables() {
             }
             _ => c.fail(format!("{label}: per-bin results present on one side only")),
         }
-        c.eq(&format!("{label}: fixed cells"), calcbj_engine::sim::fixed_cells(&pt), hex(text(&case["fixedCells"])));
+        c.eq(
+            &format!("{label}: fixed cells"),
+            calcbj_engine::sim::fixed_cells(&pt.flags),
+            hex(text(&case["fixedCells"])),
+        );
 
         let range = ints(&case["describeRange"]);
         let got = strategy::describe_indices(&pt, range[0] as i32, range[1] as i32);

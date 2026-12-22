@@ -480,7 +480,7 @@ fn strategy_fixture() -> Json {
                 w.end();
             }
         }
-        w.key("fixedCells").str(&hex(&sim::fixed_cells(&pt)[..CPB]));
+        w.key("fixedCells").str(&hex(&sim::fixed_cells(&pt.flags)[..CPB]));
         let (lo, hi) = (config.index_min.min(config.index_max), config.index_min.max(config.index_max));
         w.key("describeRange").arr().int(lo as i64).int(hi as i64).end();
         w.key("indices").arr();

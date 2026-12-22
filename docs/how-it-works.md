@@ -47,8 +47,9 @@ means 0 to 0.99), so 12 v 2, for example, stands from +4.
 `web/engine/src/sim.rs`: real shoes, all spots, peek/no-peek, insurance, surrender, splits; every decision uses the
 count at that moment. Results are tallied exactly per count bin, so bet ramps never need re-simulation. The hot loop
 deals lazily (each card is a single Fisher–Yates step, so only dealt cards cost a random number), keeps rank and tag
-packed in one value per card and skips the count lookup for decisions without index plays; what remains is mostly
-unpredictable game branching (hit/stand, busts, dealer draws).
+packed in one value per card and skips the count lookup for decisions without index plays. A hand in play is a single
+number, its row in the strategy table, so another card and the next decision are one table lookup each, without adding
+up totals and aces. What remains is mostly unpredictable game branching (hit or stand, how long a hand goes on).
 
 The app keeps the results per configuration, under a key that also names the engine's results version: results that an
 older version of CalcBJ simulated are shown as outdated, and Run starts those settings again from zero instead of adding
