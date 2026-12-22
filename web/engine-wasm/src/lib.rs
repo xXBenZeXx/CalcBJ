@@ -3,6 +3,8 @@
 //! Requests are JSON: JavaScript copies `{"op": "…", …}` into memory from [`alloc`], calls [`call`] and reads the
 //! reply, `{"ok": …}` or `{"error": "…"}`, of the returned length at [`out_ptr`]. A simulation worker sends one
 //! `simPrepare` request and then calls [`sim_run`], which hands back its tallies as doubles (no JSON on that path).
+//! Building the strategy table can take seconds, so only the first worker of a run does it: its reply has the table's
+//! decisions as text ([`table_text`]), and the other workers' requests bring them along.
 
 mod app;
 
@@ -204,6 +206,26 @@ fn with_table<T>(r: &Rules, cs: &CountSystem, sc: &StrategyConfig, f: impl FnOnc
     })
 }
 
+/// The decisions of a strategy table as text: for every cell at every count its flags as a hexadecimal digit, then for
+/// every count 1 to insure or 0.
+fn table_text(pt: &PlayTable) -> String {
+    let digits = pt.flags.iter().copied().chain(pt.insure.iter().map(|&yes| yes as u8));
+    digits.map(|d| char::from_digit(d as u32, 16).expect("four flags")).collect()
+}
+
+/// The flags and the insurance decisions of a [`table_text`].
+fn decisions(text: &str) -> Result<(Vec<u8>, Vec<bool>), String> {
+    const FLAGS: usize = strategy::NUM_BINS * strategy::CELLS_PER_BIN;
+    let digits: Option<Vec<u8>> = text.chars().map(|c| c.to_digit(16).map(|d| d as u8)).collect();
+    match digits {
+        Some(d) if d.len() == FLAGS + strategy::NUM_BINS => {
+            let (flags, insure) = d.split_at(FLAGS);
+            Ok((flags.to_vec(), insure.iter().map(|&yes| yes != 0).collect()))
+        }
+        _ => Err("table: not a strategy table".into()),
+    }
+}
+
 fn handle(req: &Value) -> Result<Value, String> {
     let op = req.get("op").and_then(Value::as_str).ok_or("missing \"op\"")?;
     match op {
@@ -341,12 +363,21 @@ fn handle(req: &Value) -> Result<Value, String> {
             let seed: String = arg(req, "seed")?;
             let seed: u64 = seed.parse().map_err(|_| "the seed must be a whole number".to_string())?;
             let index: i32 = arg(req, "worker")?;
-            let (plan, basic_ev) =
-                with_table(&r, &cs, &sc, |pt| (SimPlan::new(&r, &cs, pt, spots), pt.basic_result.player_ev));
+            // "built" is for the run's first worker, which gets no table.
+            let (plan, built) = match arg_opt::<String>(req, "table")? {
+                Some(text) => {
+                    let (flags, insure) = decisions(&text)?;
+                    (SimPlan::from_decisions(&r, &cs, &flags, &insure, spots), None)
+                }
+                None => with_table(&r, &cs, &sc, |pt| {
+                    let built = json!({ "table": table_text(pt), "basicEv": pt.basic_result.player_ev });
+                    (SimPlan::new(&r, &cs, pt, spots), Some(built))
+                }),
+            };
             let mut w = SimWorker::new(&plan, sim::worker_seed(seed, index));
             w.shuffle();
             WORKER.with_borrow_mut(|slot| *slot = Some(w));
-            Ok(json!({ "basicEv": basic_ev, "tallyLength": TALLY_LEN }))
+            Ok(json!({ "built": built, "tallyLength": TALLY_LEN }))
         }
         _ => Err(format!("unknown request \"{op}\"")),
     }
@@ -575,13 +606,55 @@ mod tests {
         assert_eq!(ok(json!({ "op": "presets" })).as_array().unwrap().len(), 13);
     }
 
+    /// The next `rounds` rounds of the worker prepared last.
+    fn tallies(rounds: u32) -> Vec<f64> {
+        let p = sim_run(rounds);
+        assert!(!p.is_null());
+        unsafe { std::slice::from_raw_parts(p, TALLY_LEN) }.to_vec()
+    }
+
+    /// The run's first worker returns the strategy table it built, and a worker that gets it plays by it.
+    #[test]
+    fn workers_share_the_table() {
+        let (r, cs, _) = defaults();
+        // Index plays at many counts, and an insurance decision that isn't the usual one.
+        let insure = IndexOverride {
+            kind: HandKind::Insurance,
+            play: PlayKind::Insure,
+            index: -1.0,
+            ..IndexOverride::default()
+        };
+        let full =
+            StrategyConfig { mode: IndexMode::FullIndices, overrides: vec![insure], ..StrategyConfig::default() };
+        let basic = StrategyConfig { mode: IndexMode::BasicOnly, ..StrategyConfig::default() };
+        let request = |sc: &StrategyConfig, table: Value| {
+            json!({
+                "op": "simPrepare", "rules": r, "count": cs, "config": sc, "spots": 2, "seed": "42", "worker": 3, "table": table
+            })
+        };
+        let first = ok(request(&full, Value::Null));
+        let with_indices = tallies(50_000);
+        let table = first["built"]["table"].as_str().expect("the table").to_string();
+        let ev = first["built"]["basicEv"].as_f64().expect("basic strategy's expectation");
+        assert!((ev - house_edge_off_top(&Rules::default())).abs() < 1e-12, "{ev}");
+
+        // Asked for basic strategy, but the table is what counts: the same worker deals the same rounds the same way.
+        let given = ok(request(&basic, json!(table)));
+        assert!(given["built"].is_null());
+        assert_eq!(tallies(50_000), with_indices);
+        ok(request(&basic, Value::Null));
+        assert_ne!(tallies(50_000), with_indices);
+
+        for bad in [&table[1..], "", &table.replacen('1', "g", 1), &format!("{table}0")] {
+            assert!(handle(&request(&full, json!(bad))).is_err());
+        }
+    }
+
     #[test]
     fn worker_tallies_and_analysis() {
         let (r, cs, sc) = defaults();
         ok(json!({ "op": "simPrepare", "rules": r, "count": cs, "config": sc, "spots": 2, "seed": "42", "worker": 0 }));
-        let p = sim_run(100_000);
-        assert!(!p.is_null());
-        let t = unsafe { std::slice::from_raw_parts(p, TALLY_LEN) }.to_vec();
+        let t = tallies(100_000);
         let nb = strategy::NUM_BINS;
         assert_eq!(t[6 * nb], 100_000.0);
         assert_eq!(t[..nb].iter().sum::<f64>(), 100_000.0);

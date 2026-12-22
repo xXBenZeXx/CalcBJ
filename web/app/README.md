@@ -22,10 +22,12 @@ npm test           # builds the engine, then runs the unit tests in tests/
 ```
 
 The unit tests (Vitest on a jsdom page, `tests/*.test.ts`, about 2 seconds) cover number formatting and reading
-(`format.test.ts`), `.bjev` files (`scenario.test.ts`: the Windows app's sample opens and writes back the same) and the
+(`format.test.ts`), `.bjev` files (`scenario.test.ts`: the Windows app's sample opens and writes back the same), the
 rules for stored results with the real engine (`results.test.ts`: older versions' results show as outdated, are never
-added to and never replace newer ones). `tests/engine.ts` loads `src/lib/engine/calcbj.wasm` and starts the app's state
-afresh with given stored data. The desktop workflow runs them before it builds any installer.
+added to and never replace newer ones) and simulation runs with the real worker script (`simulation.test.ts`: one
+strategy table for all workers; Stop, errors and dying workers while it is being built). `tests/engine.ts` loads
+`src/lib/engine/calcbj.wasm` and starts the app's state afresh with given stored data. The desktop workflow runs them
+before it builds any installer.
 
 `npm run dev` and `npm run build` first build `../engine-wasm` with cargo (Rust with the `wasm32-unknown-unknown`
 target) and copy it to `src/lib/engine/calcbj.wasm`.
@@ -80,7 +82,7 @@ Apple touch icon fill the whole square).
 | `src/lib/engine/engine.ts` | the engine on the main thread: JSON requests to the WebAssembly module (house edge, strategy tables, charts, ramp evaluation, optimiser, risk formulas) |
 | `src/lib/engine/wasm.ts` | the request protocol of `../engine-wasm` |
 | `src/lib/engine/sim-worker.ts` | a simulation worker: its own engine instance and shoe |
-| `src/lib/simulation.svelte.ts` | one worker per CPU thread; workers take 500,000-round chunks until the target is reached, and Stop keeps the chunks that finished |
+| `src/lib/simulation.svelte.ts` | one worker per CPU thread; the first builds the strategy table for all of them; workers take 500,000-round chunks until the target is reached, and Stop keeps the chunks that finished |
 | `src/lib/state.svelte.ts` | settings, results kept per configuration, Run and Stop, Compare snapshots; settings and results are saved in the browser. A results key ends with the engine's results version (`#results=2`, see `../engine/README.md`): results of the same settings under an older version (or none, up to 0.1.6) are shown as outdated (`simOutdated`), are never added to, and give way to the newer ones |
 | `src/lib/sweep.svelte.ts` | the sensitivity sweep: one simulation (or optimiser run) per value; in a decks sweep, running and unbalanced counts get each deck count's own index range and ramp (`rampForRules`) |
 | `src/lib/scenario.ts`, `src/lib/files.ts` | the `.bjev` format, and opening and saving files |
@@ -93,7 +95,10 @@ Apple touch icon fill the whole square).
 | `vite.config.ts` | the build, and the service worker with the list of files to cache |
 
 Simulations only run when you press Run (F5); Esc stops. On a Ryzen 7 9800X3D (16 threads), 200 million rounds of
-6 decks H17, Hi-Lo with I18 + Fab 4 and 3 spots take 2.5 s (about 80M rounds/s).
+6 decks H17, Hi-Lo with I18 + Fab 4 and 3 spots took 2.5 s with version 0.1.8 (about 80M rounds/s). Since then the
+simulator is faster and the workers share one strategy table: on a Core i7-1260P (16 threads) the same run, from pressing
+Run on a freshly opened page, went from 4.9 s to 3.2 s, and a sweep over 1 to 8 decks with 10 million rounds per point
+from 10 s to 5 s.
 
 ## Desktop app
 

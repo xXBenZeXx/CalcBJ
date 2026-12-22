@@ -9,7 +9,7 @@ Android, web) run it as WebAssembly through `../engine-wasm`.
 | `src/dealer.rs` | exact dealer probabilities with card removal |
 | `src/ca.rs` | combinatorial analysis of one shoe composition (optionally regressed to a count after taking out the cards on the table), basic strategy and off-the-top expectation with exact card removal |
 | `src/strategy.rs` | strategy tables per count, generated indices (with each count bin's unseen cards and average count from `bin_moments`), overrides, index list |
-| `src/sim.rs` | shoe simulator, count lookup, multi-threaded driver (native only) |
+| `src/sim.rs` | shoe simulator, count lookup, multi-threaded driver (native only). `SimPlan::from_decisions` takes a finished strategy table's decisions, so that the app's workers can share one |
 | `src/analysis.rs` | bet-ramp evaluation, ROR, trip ruin, optimiser |
 | `src/num.rs` | .NET behaviour that results and texts depend on: `Math.Max`/`Math.Min` ties, round-half-to-even, number formatting |
 

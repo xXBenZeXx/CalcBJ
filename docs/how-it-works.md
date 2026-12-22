@@ -51,6 +51,9 @@ packed in one value per card and skips the count lookup for decisions without in
 number, its row in the strategy table, so another card and the next decision are one table lookup each, without adding
 up totals and aces. What remains is mostly unpredictable game branching (hit or stand, how long a hand goes on).
 
+The app runs one worker per thread. The first one builds the strategy table, which can take half a second or more, and
+the others get the finished table from it, so all of them deal as soon as it is there.
+
 The app keeps the results per configuration, under a key that also names the engine's results version: results that an
 older version of CalcBJ simulated are shown as outdated, and Run starts those settings again from zero instead of adding
 to them (`RESULTS_VERSION`, see `web/engine/README.md`).

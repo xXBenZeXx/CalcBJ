@@ -6,8 +6,15 @@ export type WorkerRequest =
   | { type: "prepare"; job: number; request: object }
   | { type: "run"; job: number; rounds: number };
 
+/** What a run's first worker works out for all of them: the strategy table's decisions and basic strategy's expectation. */
+export interface BuiltTable {
+  table: string;
+  basicEv: number;
+}
+
 export type WorkerReply =
-  | { type: "prepared"; job: number; basicEv: number }
+  /** `built` is null from a worker that was given the table with its request. */
+  | { type: "prepared"; job: number; built: BuiltTable | null }
   | { type: "tally"; job: number; rounds: number; tally: Float64Array }
   | { type: "error"; job: number; message: string };
 
@@ -61,8 +68,8 @@ async function handle(m: WorkerRequest): Promise<void> {
   try {
     if (!engine) throw new Error("The engine could not be loaded" + (loadError ? ": " + loadError : "."));
     if (m.type === "prepare") {
-      const info = engine.call<{ basicEv: number }>({ op: "simPrepare", ...m.request });
-      scope.postMessage({ type: "prepared", job: m.job, basicEv: info.basicEv });
+      const { built } = engine.call<{ built: BuiltTable | null }>({ op: "simPrepare", ...m.request });
+      scope.postMessage({ type: "prepared", job: m.job, built });
     } else {
       const tally = engine.simRun(m.rounds);
       scope.postMessage({ type: "tally", job: m.job, rounds: m.rounds, tally }, [tally.buffer]);

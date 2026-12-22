@@ -1,6 +1,7 @@
-// Runs simulations on all cores: one Web Worker per thread, each with its own engine and shoe. Like the Windows
-// app, workers take chunks of rounds until the target is reached; a stop lets the chunks in progress finish (for a
-// limited time). The results so far are also passed on as checkpoints, so that a closed or killed app keeps them.
+// Runs simulations on all cores: one Web Worker per thread, each with its own engine and shoe. The first worker
+// builds the strategy table and starts dealing; the others get the finished table from it and join in. Like the
+// Windows app, workers take chunks of rounds until the target is reached; a stop lets the chunks in progress finish
+// (for a limited time). The results so far are also passed on as checkpoints, so that a closed or killed app keeps them.
 import { engineModule } from "./engine/engine";
 import type { WorkerReply, WorkerRequest } from "./engine/sim-worker";
 import type { CountMetric, CountSystem, Rules, SimData, StrategyConfig } from "./engine/types";
@@ -63,7 +64,8 @@ export interface SimLabels {
  */
 export type SimListener = (data: SimData | null, phase: "progress" | "checkpoint" | "finished") => void;
 
-type WorkerState = "preparing" | "idle" | "running" | "failed";
+/** A "waiting" worker hasn't been asked for anything yet: the first one is still building the strategy table. */
+type WorkerState = "waiting" | "preparing" | "idle" | "running" | "failed";
 
 function randomSeed(): string {
   const seed = new BigUint64Array(1);
@@ -109,6 +111,8 @@ interface Run {
   labels: SimLabels;
   listener: SimListener;
   threads: number;
+  /** What every worker is set up with, besides its number and the strategy table. */
+  setup: object;
   /** Tallies of the chunks finished so far. */
   tally: Float64Array;
   states: WorkerState[];
@@ -183,8 +187,9 @@ class Simulation {
       labels,
       listener,
       threads,
+      setup: { ...req, threads: undefined, rounds: undefined, seed: randomSeed() },
       tally: new Float64Array(TALLY_LEN),
-      states: new Array<WorkerState>(threads).fill("preparing"),
+      states: new Array<WorkerState>(threads).fill("waiting"),
       claimed: 0,
       basicEv: Number.NaN,
       stopping: false,
@@ -217,10 +222,14 @@ class Simulation {
       this.finish(r);
       return;
     }
-    const request = { ...req, threads: undefined, rounds: undefined, seed: randomSeed() };
-    this.pool.forEach((w, i) =>
-      w?.postMessage({ type: "prepare", job: r.job, request: { ...request, worker: i } } satisfies WorkerRequest),
-    );
+    this.prepare(r, 0, null);
+  }
+
+  /** Sets worker i up for the run. The first one gets no strategy table: it builds it and sends it back. */
+  private prepare(r: Run, i: number, table: string | null): void {
+    r.states[i] = "preparing";
+    const request = { ...r.setup, worker: i, table };
+    this.pool[i]?.postMessage({ type: "prepare", job: r.job, request } satisfies WorkerRequest);
   }
 
   private reply(w: Worker, m: WorkerReply): void {
@@ -229,8 +238,11 @@ class Simulation {
     // Replies to an earlier run, or from a worker that was given up, are ignored.
     if (!r || m.job !== r.job || i < 0 || i >= r.threads) return;
     if (m.type === "prepared") {
-      r.basicEv = m.basicEv;
+      if (m.built) r.basicEv = m.built.basicEv;
       this.assign(r, i);
+      // The table is there: the others join in, if the first chunk leaves them anything to do.
+      if (m.built && !r.stopping && r.claimed < r.req.rounds)
+        for (let k = 1; k < r.threads; k++) this.prepare(r, k, m.built.table);
     } else if (m.type === "tally") {
       for (let k = 0; k < TALLY_LEN; k++) r.tally[k] += m.tally[k];
       this.done += m.rounds;
