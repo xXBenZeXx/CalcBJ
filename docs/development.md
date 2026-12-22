@@ -63,9 +63,9 @@ project but not built yet ([below](#iphone-later)).
   `CalcBJ_<version>_android-arm64.apk` is attached to that version's release, next to the desktop installers.
 * by hand: Actions → Phone apps → Run workflow.
 
-How users install and update it is in the [README](../README.md#download). The repository is private, so on a phone
-the Releases page needs a GitHub sign-in in the browser first (or the GitHub app). From a PC with Android's platform
-tools, `adb install -r CalcBJ_<version>_android-arm64.apk` installs it too.
+How users install and update it is in the [README](../README.md#download). The repository is public, so the phone's
+browser downloads the APK from the Releases page without a GitHub account. From a PC with Android's platform tools,
+`adb install -r CalcBJ_<version>_android-arm64.apk` installs it too.
 
 A higher `version` makes a new release; a new build of the same version replaces the release's APK and installs over
 the old one too. Updates install over the installed app only because every APK is signed with the same key (below).
@@ -140,16 +140,17 @@ The iPhone app is prepared but not built yet: `phone.yml` has a job for it that 
   free Apple ID and installed over USB by Sideloadly on Windows (which needs iTunes and iCloud from Apple's website).
   The signature lasts 7 days, so it has to be refreshed every week; at most 3 such apps; Developer Mode must be on
   (Settings → Privacy & Security).
-* **The web app on GitHub Pages**: with GitHub Pro, Pages also works from this private repository, at no extra cost.
-  Publish `web\app\dist` (built with `npm run build`; there is no Pages workflow yet), open the address in Safari and
-  choose Share → Add to Home Screen: it then works offline. The site itself is public (anyone with the address can use
-  it; the repository stays private), iOS may clear its storage when the phone runs short of space, and saving `.bjev`
-  files from a Home Screen app is unreliable.
+* **The web app on GitHub Pages**: free, as the repository is public (a private one would need GitHub Pro). Publish
+  `web\app\dist` (built with `npm run build`; there is no Pages workflow yet), open the address in Safari and choose
+  Share → Add to Home Screen: it then works offline. The site is public too (anyone with the address can use it), iOS
+  may clear its storage when the phone runs short of space, and saving `.bjev` files from a Home Screen app is
+  unreliable.
 
 ### Costs
 
-The repository is private, so GitHub counts Actions time against the account's included usage: $12 a month with
-GitHub Free and $18 with GitHub Pro, at $0.006 a minute on Linux and $0.062 on a Mac. An Android run (build and
-emulator test) should take roughly 20 to 30 Linux minutes (about $0.15), an iPhone run about 10 Mac minutes (about
-$0.60); these are estimates until the first runs. Artifacts count towards the account's storage (500 MB with Free,
-1 GB with Pro): the workflow keeps them for 14 days, the emulator's debug APK for 3.
+The repository is public, so GitHub's standard Linux, Windows and Mac runners cost nothing. An Android run (build and
+emulator test) should take roughly 20 to 30 Linux minutes, an iPhone run about 10 Mac minutes; these are estimates
+until the first runs. In a private repository that time would count against the account's included usage ($12 a month
+with GitHub Free, $18 with GitHub Pro) at $0.006 a minute on Linux and $0.062 on a Mac: about $0.15 for an Android run
+and $0.60 for an iPhone run. Artifacts count towards the account's storage (500 MB with Free, 1 GB with Pro): the
+workflow keeps them for 14 days, the emulator's debug APK for 3.
